@@ -1,12 +1,13 @@
 use std::cmp;
 
-use cosmic::cosmic_config::{self, ConfigGet, ConfigSet};
-use cosmic::iced::{Alignment, Length};
-use cosmic::{Element, Task, cosmic_theme, theme, widget};
 use cosmic_comp_config::{KeyboardConfig, XkbConfig};
+use cosmic_config::{ConfigGet, ConfigSet};
+use cosmic_gpui::{TextInput, TextInputEvent};
+use gpui::prelude::*;
+use gpui::{Context, Entity, Focusable as _, IntoElement, Subscription, Window};
 use slotmap::{DefaultKey, SlotMap};
 
-use crate::{fl, page};
+use crate::{fl, ui};
 
 pub type Locale = String;
 pub type Variant = String;
@@ -18,24 +19,11 @@ pub enum LayoutSource {
     Extra,
 }
 
-#[derive(Clone, Debug)]
-pub enum Message {
-    Search(String),
-    Select(DefaultKey),
-}
-
-impl From<Message> for super::Message {
-    fn from(message: Message) -> Self {
-        super::Message::Keyboard(message)
-    }
-}
-
 pub struct Page {
-    search_id: widget::Id,
-    search: String,
-    regex_opt: Option<regex::Regex>,
+    search: Entity<TextInput>,
+    _search_events: Subscription,
     selected_opt: Option<DefaultKey>,
-    config: cosmic_config::Config,
+    config: Option<cosmic_config::Config>,
     xkb: XkbConfig,
     keyboard_config: KeyboardConfig,
     keyboard_layouts: SlotMap<DefaultKey, (Locale, Variant, Description, LayoutSource)>,
@@ -43,52 +31,35 @@ pub struct Page {
 }
 
 impl Page {
-    pub fn new() -> Self {
-        let config = cosmic_config::Config::new("com.system76.CosmicComp", 1).unwrap();
-
-        Self {
-            search_id: widget::Id::unique(),
-            search: String::new(),
-            regex_opt: None,
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| TextInput::new(fl!("type-to-search"), cx));
+        let search_events = cx.subscribe(&search, |page, _, event, cx| {
+            if *event == TextInputEvent::Changed {
+                page.selected_opt = None;
+                cx.notify();
+            }
+        });
+        let config = cosmic_config::Config::new("com.system76.CosmicComp", 1)
+            .inspect_err(|why| tracing::error!(?why, "failed to open the compositor's settings"))
+            .ok();
+        let mut page = Self {
+            search,
+            _search_events: search_events,
             selected_opt: None,
             keyboard_layouts: SlotMap::new(),
             active_layouts: Vec::new(),
             xkb: XkbConfig::default(),
             keyboard_config: KeyboardConfig::default(),
             config,
-        }
+        };
+        page.read_layouts();
+        page
     }
 
-    pub fn update(&mut self, message: Message) -> Task<page::Message> {
-        match message {
-            Message::Search(search) => {
-                self.selected_opt = None;
-                self.search = search;
-                self.regex_opt = None;
-                if !self.search.is_empty() {
-                    let pattern = regex::escape(&self.search);
-                    match regex::RegexBuilder::new(&pattern)
-                        .case_insensitive(true)
-                        .build()
-                    {
-                        Ok(regex) => self.regex_opt = Some(regex),
-                        Err(err) => {
-                            tracing::warn!(
-                                err = err.to_string(),
-                                "failed to parse regex {:?}",
-                                pattern
-                            );
-                        }
-                    };
-                }
-            }
-            Message::Select(selected) => {
-                self.selected_opt = Some(selected);
-                self.active_layouts = vec![selected];
-                self.update_xkb_config();
-            }
-        }
-        Task::none()
+    fn select(&mut self, selected: DefaultKey) {
+        self.selected_opt = Some(selected);
+        self.active_layouts = vec![selected];
+        self.update_xkb_config();
     }
 
     fn update_xkb_config(&mut self) {
@@ -116,8 +87,11 @@ impl Page {
             config.set("xkb_config", xkb)
         }
 
+        let Some(config) = &self.config else {
+            return;
+        };
         let result = update_xkb_config(
-            &self.config,
+            config,
             &mut self.xkb,
             &mut self
                 .active_layouts
@@ -132,19 +106,12 @@ impl Page {
             tracing::error!(?why, "Failed to set config 'xkb_config'");
         }
     }
-}
 
-impl page::Page for Page {
-    fn title(&self) -> String {
-        fl!("keyboard-layout-page")
-    }
-
-    fn as_any(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-
-    fn init(&mut self) -> Task<page::Message> {
-        self.xkb = self.config.get("xkb_config").unwrap_or_else(|why| {
+    fn read_layouts(&mut self) {
+        let Some(config) = &self.config else {
+            return;
+        };
+        self.xkb = config.get("xkb_config").unwrap_or_else(|why| {
             if why.is_err() {
                 tracing::error!(?why, "Failed to read xkb_config");
             }
@@ -152,7 +119,7 @@ impl page::Page for Page {
             XkbConfig::default()
         });
 
-        self.keyboard_config = self.config.get("keyboard_config").unwrap_or_else(|why| {
+        self.keyboard_config = config.get("keyboard_config").unwrap_or_else(|why| {
             if why.is_err() {
                 tracing::error!(?why, "Failed to read keyboard_config");
             }
@@ -259,71 +226,51 @@ impl page::Page for Page {
                 tracing::error!(?why, "failed to get keyboard layouts");
             }
         }
-
-        Task::none()
     }
+}
 
-    fn open(&mut self) -> cosmic::Task<page::Message> {
-        widget::text_input::focus(self.search_id.clone())
+impl super::Page for Page {
+    fn title(&self) -> String {
+        fl!("keyboard-layout-page")
     }
 
     fn completed(&self) -> bool {
         self.selected_opt.is_some()
     }
 
-    fn view(&self) -> Element<'_, page::Message> {
-        let cosmic_theme::Spacing {
-            space_xxs, space_m, ..
-        } = theme::spacing();
+    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |search, cx| {
+            search.set_placeholder(fl!("type-to-search"), cx)
+        });
+        window.focus(&self.search.focus_handle(cx), cx);
+    }
+}
 
-        let mut list = widget::list_column();
-
-        for (id, (_locale, variant, description, _source)) in &self.keyboard_layouts {
-            if self
-                .regex_opt
-                .as_ref()
-                .is_none_or(|re| re.is_match(description))
-            {
-                let selected = Some(id) == self.selected_opt;
-                let item = widget::settings::item::builder(description).control(
-                    widget::row::with_children(vec![
-                        widget::text::body(variant).into(),
-                        if selected {
-                            widget::icon::from_name("object-select-symbolic")
-                                .size(16)
-                                .into()
-                        } else {
-                            widget::space::horizontal().width(16).into()
-                        },
-                    ])
-                    .align_y(Alignment::Center)
-                    .spacing(space_xxs),
-                );
-
-                //TODO: properly style this
-                let input_source = widget::button::custom(item)
-                    .width(Length::Fill)
-                    .on_press(Message::Select(id))
-                    .class(if selected {
-                        theme::Button::Link
-                    } else {
-                        theme::Button::MenuRoot
-                    });
-
-                list = list.add(input_source);
-            }
-        }
-
-        let search_input = widget::search_input(fl!("type-to-search"), &self.search)
-            .id(self.search_id.clone())
-            .on_input(Message::Search);
-
-        let element: Element<_> = widget::column::with_children(vec![
-            search_input.into(),
-            widget::space::vertical().height(space_m).into(),
-            widget::scrollable(list).into(),
-        ])
-        .into();
-        element.map(page::Message::Keyboard)
+impl Render for Page {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let search = self.search.read(cx).text().to_lowercase();
+        let rows: Vec<_> = self
+            .keyboard_layouts
+            .iter()
+            .filter(|(_, (_, _, description, _))| description.to_lowercase().contains(&search))
+            .enumerate()
+            .map(|(row, (id, (_, variant, description, _)))| {
+                ui::choice(
+                    ("layout", row),
+                    description.clone(),
+                    (!variant.is_empty()).then(|| variant.clone().into()),
+                    Some(id) == self.selected_opt,
+                    cx,
+                )
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    page.select(id);
+                    cx.notify();
+                }))
+            })
+            .collect();
+        ui::searched(
+            Some(&self.search),
+            ui::scrolling("layouts").child(ui::section(cx).children(rows)),
+        )
     }
 }

@@ -1,361 +1,174 @@
 // Copyright 2026 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use cosmic::iced::Length;
-use cosmic::iced::alignment::Vertical;
-use cosmic::{Apply, Element, surface, widget};
+use cosmic_gpui::{Button, switch};
+use gpui::prelude::*;
+use gpui::{Context, IntoElement, Window, div, px};
 use pop_system_updater_zbus::client::ClientProxy;
-use pop_system_updater_zbus::client::notification::ClientProxy as NotificationClientProxy;
-use pop_system_updater_zbus::{Interval, Schedule, client};
-use std::any::Any;
-use std::sync::Arc;
-use std::unreachable;
+use pop_system_updater_zbus::{Config, Interval, Schedule};
 
-#[derive(Clone, Debug)]
-pub enum Message {
-    SetAutomaticUpdates(bool),
-    SetSchedule(Schedule),
-    /// Handling of internal messages
-    Surface(surface::Action<crate::Message>),
-    SystemUpdateClient(ClientProxy<'static>, NotificationClientProxy<'static>),
-    SystemUpdateConfigs(
-        pop_system_updater_zbus::Config,
-        pop_system_updater_zbus::Local,
-    ),
-    Error(String),
-}
-
-impl From<Message> for super::Message {
-    fn from(message: Message) -> Self {
-        super::Message::Updates(message)
-    }
-}
-
-impl From<Message> for crate::Message {
-    fn from(message: Message) -> Self {
-        crate::Message::PageMessage(super::Message::Updates(message))
-    }
-}
+use crate::{fl, rt, ui};
 
 #[derive(Default)]
 pub struct Page {
-    pub clients: Option<(
-        client::ClientProxy<'static>,
-        client::notification::ClientProxy<'static>,
-    )>,
-    pub notification_config: pop_system_updater_zbus::Local,
-    pub config: pop_system_updater_zbus::Config,
-    pub frequency_labels: Vec<String>,
-    pub interval_labels: Vec<String>,
-    pub time_labels: Vec<String>,
-    pub hour_label: String,
-    pub minute_label: String,
-    pub is_pm: usize,
-    pub hour: u8,
-    pub minute: u8,
+    client: Option<ClientProxy<'static>>,
+    config: Config,
 }
 
 impl Page {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let loaded = rt::spawn(async {
+            let client = match rt::system_bus().await {
+                Ok(conn) => ClientProxy::new(&conn).await,
+                Err(why) => Err(why),
+            };
+            let config = pop_system_updater_zbus::config::load_system().await;
+            (client, config)
+        });
+        cx.spawn(async move |page, cx| {
+            let Ok((client, config)) = loaded.await else {
+                return;
+            };
+            let _ = page.update(cx, |page, cx| {
+                page.client = client
+                    .inspect_err(|why| tracing::error!(%why, "DBus proxy connection failed"))
+                    .ok();
+                page.config = config;
+                cx.notify();
+            });
+        })
+        .detach();
         Self::default()
     }
 
-    pub fn update(&mut self, message: Message) -> cosmic::Task<crate::Message> {
-        match message {
-            Message::SetSchedule(schedule) => {
-                self.apply_schedule(&schedule);
-                self.config.schedule = Some(schedule.clone());
-
-                if let Some((client, _)) = self.clients.as_ref() {
-                    let mut client = client.clone();
-                    tokio::task::spawn(async move {
-                        _ = client.update_scheduling_set(schedule).await;
-                    });
-                }
-            }
-            Message::SetAutomaticUpdates(enable) => {
-                self.config.auto_update = enable;
-
-                if let Some((client, _)) = self.clients.as_ref() {
-                    let mut client = client.clone();
-                    tokio::task::spawn(async move {
-                        _ = client.auto_update_set(enable).await;
-                    });
-                }
-            }
-
-            Message::SystemUpdateClient(client_proxy, notification_proxy) => {
-                self.clients = Some((client_proxy, notification_proxy));
-            }
-
-            Message::SystemUpdateConfigs(config, notification_config) => {
-                if let Some(ref schedule) = config.schedule {
-                    self.apply_schedule(schedule);
-                }
-                self.config = config;
-                self.notification_config = notification_config;
-            }
-
-            Message::Error(why) => {
-                tracing::error!(?why, "updates page");
-            }
-
-            Message::Surface(a) => {
-                return cosmic::task::message(crate::Message::Surface(a));
-            }
+    fn set_automatic(&mut self, enable: bool, cx: &mut Context<Self>) {
+        self.config.auto_update = enable;
+        if let Some(mut client) = self.client.clone() {
+            rt::spawn(async move {
+                _ = client.auto_update_set(enable).await;
+            });
         }
-
-        cosmic::Task::none()
+        cx.notify();
     }
 
-    #[inline(never)]
-    fn apply_schedule(&mut self, schedule: &Schedule) {
-        fn as_12(hour: u8) -> (u8, bool) {
-            if hour == 0 {
-                (12, false)
-            } else if hour < 12 {
-                (hour, false)
-            } else if hour == 12 {
-                (12, true)
-            } else {
-                (hour - 12, true)
-            }
+    fn set_schedule(&mut self, schedule: Schedule, cx: &mut Context<Self>) {
+        self.config.schedule = Some(schedule.clone());
+        if let Some(mut client) = self.client.clone() {
+            rt::spawn(async move {
+                _ = client.update_scheduling_set(schedule).await;
+            });
         }
+        cx.notify();
+    }
 
-        let (hour, is_pm) = match as_12(schedule.hour) {
-            (hour, false) => (hour, 0),
-            (hour, true) => (hour, 1),
+    fn schedule(&self) -> Schedule {
+        self.config
+            .schedule
+            .clone()
+            .unwrap_or_else(Config::default_schedule)
+    }
+
+    /// An hour or minute with buttons to move it, wrapping at `count`.
+    fn stepper(
+        &self,
+        id: &'static str,
+        label: String,
+        value: u8,
+        count: u8,
+        set: fn(&mut Schedule, u8),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let button = |index: usize, name: &'static str, to: u8| {
+            Button::new((id, index), name).on_click(cx.listener(move |page, _, _, cx| {
+                let mut schedule = page.schedule();
+                set(&mut schedule, to);
+                page.set_schedule(schedule, cx);
+            }))
         };
-
-        self.hour_label = format!("{:02}", hour);
-        self.hour = hour;
-        self.minute_label = format!("{:02}", schedule.minute);
-        self.minute = schedule.minute;
-        self.is_pm = is_pm;
+        let control = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(button(0, "−", (value + count - 1) % count))
+            .child(div().w(px(32.0)).text_center().child(format!("{value:02}")))
+            .child(button(1, "+", (value + 1) % count));
+        ui::setting(label, None, control)
     }
 }
 
 impl super::Page for Page {
-    fn as_any(&mut self) -> &mut dyn Any {
-        self
-    }
-
     fn title(&self) -> String {
-        crate::fl!("updates-page")
+        fl!("updates-page")
     }
 
     fn skippable(&self) -> bool {
         true
     }
-
-    fn init(&mut self) -> cosmic::Task<super::Message> {
-        cosmic::Task::batch([
-            cosmic::Task::future(async { load_clients().await }),
-            cosmic::Task::future(async { load_configs().await }),
-        ])
-    }
-
-    fn open(&mut self) -> cosmic::Task<super::Message> {
-        self.time_labels = vec![crate::fl!("time-am"), crate::fl!("time-pm")];
-
-        self.frequency_labels = vec![
-            crate::fl!("disabled"),
-            crate::fl!("frequency-daily"),
-            crate::fl!("frequency-weekly"),
-            crate::fl!("frequency-monthly"),
-        ];
-
-        self.interval_labels = vec![
-            crate::fl!("time-monday"),
-            crate::fl!("time-tuesday"),
-            crate::fl!("time-wednesday"),
-            crate::fl!("time-thursday"),
-            crate::fl!("time-friday"),
-            crate::fl!("time-saturday"),
-            crate::fl!("time-sunday"),
-            crate::fl!("time-weekdays"),
-        ];
-
-        cosmic::Task::none()
-    }
-
-    fn view(&self) -> Element<'_, super::Message> {
-        let theme = cosmic::theme::active();
-        let spacing = &theme.cosmic().spacing;
-
-        let automatic_updates_toggle =
-            widget::settings::item::builder(crate::fl!("updates-page", "automatic-toggle"))
-                .toggler(self.config.auto_update, |enable| {
-                    Message::SetAutomaticUpdates(enable).into()
-                });
-
-        let update_schedule = self.config.auto_update.then_some({
-            let schedule = self
-                .config
-                .schedule
-                .clone()
-                .unwrap_or_else(pop_system_updater_zbus::Config::default_schedule);
-
-            let hour = self.hour;
-            let minute = self.minute;
-            let is_pm = self.is_pm;
-
-            let interval_pos = match schedule.interval {
-                Interval::Monday => 0,
-                Interval::Tuesday => 1,
-                Interval::Wednesday => 2,
-                Interval::Thursday => 3,
-                Interval::Friday => 4,
-                Interval::Saturday => 5,
-                Interval::Sunday => 6,
-                Interval::Weekdays => 7,
-            };
-
-            let schedule = Arc::new(schedule);
-
-            let interval = cosmic::widget::dropdown::popup_dropdown(
-                &self.interval_labels,
-                Some(interval_pos),
-                {
-                    let schedule = schedule.clone();
-                    move |pos| {
-                        let mut schedule = schedule.as_ref().clone();
-                        schedule.interval = match pos {
-                            0 => Interval::Monday,
-                            1 => Interval::Tuesday,
-                            2 => Interval::Wednesday,
-                            3 => Interval::Thursday,
-                            4 => Interval::Friday,
-                            5 => Interval::Saturday,
-                            6 => Interval::Sunday,
-                            7 => Interval::Weekdays,
-                            _ => unreachable!("unknown interval index"),
-                        };
-
-                        super::Message::from(Message::SetSchedule(schedule))
-                    }
-                },
-                cosmic::iced::window::Id::RESERVED,
-                |a| Message::Surface(a).into(),
-                crate::Message::from,
-            );
-
-            let hour = cosmic::widget::spin_button::vertical(
-                &self.hour_label,
-                crate::fl!("time-hour"),
-                hour,
-                1,
-                0,
-                13,
-                {
-                    let schedule = schedule.clone();
-                    move |mut v: u8| {
-                        let mut schedule = schedule.as_ref().clone();
-                        if v != hour {
-                            if is_pm == 1 {
-                                if v == 0 {
-                                    v = 12;
-                                } else if hour == 12 && v == 11 {
-                                    v = 11
-                                } else if hour == 11 && v == 12 {
-                                    v = 0;
-                                } else if v != 13 {
-                                    v += 12;
-                                }
-                            } else if hour == 12 && v == 11 {
-                                v = 23;
-                            } else if v == 13 {
-                                v = 1;
-                            }
-
-                            schedule.hour = v
-                        }
-
-                        Message::SetSchedule(schedule).into()
-                    }
-                },
-            );
-
-            let minute = cosmic::widget::spin_button::vertical(
-                &self.minute_label,
-                crate::fl!("time-minute"),
-                minute,
-                1,
-                0,
-                59,
-                {
-                    let schedule = schedule.clone();
-                    move |v| {
-                        let mut schedule = schedule.as_ref().clone();
-                        schedule.minute = v;
-                        Message::SetSchedule(schedule).into()
-                    }
-                },
-            );
-
-            let time_of_day = cosmic::widget::dropdown::popup_dropdown(
-                &self.time_labels,
-                Some(is_pm),
-                {
-                    let schedule = schedule.clone();
-                    move |pos| {
-                        let mut schedule = schedule.as_ref().clone();
-                        if pos != is_pm {
-                            if pos == 1 {
-                                schedule.hour += 12
-                            } else {
-                                schedule.hour -= 12;
-                            }
-                        }
-
-                        Message::SetSchedule(schedule).into()
-                    }
-                },
-                cosmic::iced::window::Id::RESERVED,
-                |a| Message::Surface(a).into(),
-                crate::Message::from,
-            );
-
-            let control = widget::row([
-                interval.into(),
-                hour.into(),
-                minute.into(),
-                time_of_day.into(),
-            ])
-            .align_y(Vertical::Center);
-
-            cosmic::widget::settings::item::builder(crate::fl!("updates-page", "schedule"))
-                .control(control)
-        });
-
-        let settings = cosmic::widget::settings::section::section()
-            .add(automatic_updates_toggle)
-            .add_maybe(update_schedule);
-
-        widget::column::with_capacity(2)
-            .push(settings)
-            .spacing(spacing.space_l)
-            .width(Length::Fill)
-            .apply(Element::from)
-    }
 }
 
-pub async fn load_clients() -> super::Message {
-    let system_client = client::ClientProxy::new(crate::zbus_system_connection());
-    let session_client = client::notification::ClientProxy::new(crate::zbus_session_connection());
-
-    match futures::try_join!(system_client, session_client) {
-        Ok((system_client, session_client)) => {
-            Message::SystemUpdateClient(system_client, session_client).into()
+impl Render for Page {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let auto = self.config.auto_update;
+        let toggle = switch("automatic", auto, cx)
+            .tab_index(0)
+            .on_click(cx.listener(move |page, _, _, cx| page.set_automatic(!auto, cx)));
+        let mut settings = ui::section(cx).child(ui::setting(
+            fl!("updates-page", "automatic-toggle"),
+            None,
+            toggle,
+        ));
+        if auto {
+            let schedule = self.schedule();
+            let intervals = [
+                (Interval::Monday, fl!("time-monday")),
+                (Interval::Tuesday, fl!("time-tuesday")),
+                (Interval::Wednesday, fl!("time-wednesday")),
+                (Interval::Thursday, fl!("time-thursday")),
+                (Interval::Friday, fl!("time-friday")),
+                (Interval::Saturday, fl!("time-saturday")),
+                (Interval::Sunday, fl!("time-sunday")),
+                (Interval::Weekdays, fl!("time-weekdays")),
+            ];
+            let days = std::mem::discriminant(&schedule.interval);
+            let days =
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .children(intervals.into_iter().enumerate().map(
+                        |(index, (interval, name))| {
+                            let selected = std::mem::discriminant(&interval) == days;
+                            let mut to = schedule.clone();
+                            to.interval = interval;
+                            Button::new(("day", index), name)
+                                .selected(selected)
+                                .on_click(cx.listener(move |page, _, _, cx| {
+                                    page.set_schedule(to.clone(), cx)
+                                }))
+                        },
+                    ));
+            settings = settings
+                .child(div().px(px(16.0)).child(fl!("updates-page", "schedule")))
+                .child(days)
+                .child(self.stepper(
+                    "hour",
+                    fl!("time-hour"),
+                    schedule.hour,
+                    24,
+                    |schedule, hour| schedule.hour = hour,
+                    cx,
+                ))
+                .child(self.stepper(
+                    "minute",
+                    fl!("time-minute"),
+                    schedule.minute,
+                    60,
+                    |schedule, minute| schedule.minute = minute,
+                    cx,
+                ));
         }
-        Err(why) => Message::Error(format!("DBus proxy connection failed: {why}")).into(),
+        ui::scrolling("updates").child(settings)
     }
-}
-
-pub async fn load_configs() -> super::Message {
-    let (config, notification_config) = futures::join!(
-        pop_system_updater_zbus::config::load_system(),
-        pop_system_updater_zbus::config::load_session(),
-    );
-    Message::SystemUpdateConfigs(config, notification_config).into()
 }

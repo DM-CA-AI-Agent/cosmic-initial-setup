@@ -51,7 +51,10 @@ pub fn set_locale(locale: &str) {
         std::env::set_var("LANG", locale);
     }
 
-    if let Ok(locale) = LanguageIdentifier::from_str(locale) {
+    // `locale -a` names carry an encoding, such as `fr_FR.utf8`, which isn't
+    // part of a language identifier.
+    let language = locale.split(['.', '@']).next().unwrap_or(locale);
+    if let Ok(locale) = LanguageIdentifier::from_str(language) {
         let localizer = localizer();
         let mut lang_requester = i18n_embed::DesktopLanguageRequester::new();
         _ = lang_requester.set_language_override(Some(locale));

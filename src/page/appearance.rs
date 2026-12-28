@@ -1,17 +1,13 @@
 mod preview;
 
-use cosmic::cosmic_config::{Config, ConfigGet, ConfigSet, CosmicConfigEntry};
-use cosmic::cosmic_theme::{self, Theme as CosmicTheme, ThemeBuilder, ThemeMode};
-use cosmic::iced::core::text::LineHeight;
-use cosmic::iced::widget::{rich_text, span};
-use cosmic::iced::{Alignment, Length, alignment, never};
-use cosmic::theme::{self, ThemeType};
-use cosmic::widget::ListColumn;
-use cosmic::{Element, Task, widget};
+use cosmic_config::{Config, ConfigGet, ConfigSet, CosmicConfigEntry};
+use cosmic_gpui::{CosmicTheme as Look, rgba, switch};
+use cosmic_theme::{Theme as CosmicTheme, ThemeBuilder, ThemeMode};
 use cosmic_theme_bundle_config::bundle::{self, Part};
-use std::sync::Arc;
+use gpui::prelude::*;
+use gpui::{Context, HighlightStyle, IntoElement, StyledText, Window, div, px};
 
-use crate::{fl, page};
+use crate::{fl, ui};
 
 struct Theme {
     name: String,
@@ -54,18 +50,6 @@ fn live_frosted_glass(is_dark: bool) -> bool {
         .ok()
         .and_then(|config| config.get::<bool>("frosted_windows").ok())
         .unwrap_or(false)
-}
-
-#[derive(Clone, Debug)]
-pub enum Message {
-    Select(usize),
-    ToggleFrosted(bool),
-}
-
-impl From<Message> for super::Message {
-    fn from(message: Message) -> Self {
-        super::Message::Appearance(message)
-    }
 }
 
 pub struct Page {
@@ -138,76 +122,59 @@ impl Page {
         }
     }
 
-    pub fn update(&mut self, message: Message) -> Task<page::Message> {
-        match message {
-            Message::Select(index) => {
-                let Some(selected_theme) = self.themes.get_mut(index) else {
-                    return Task::none();
-                };
+    /// Writes the theme, which this app and the rest of the desktop then take up.
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(selected_theme) = self.themes.get_mut(index) else {
+            return;
+        };
 
-                selected_theme.builder.frosted_applets = self.frosted_glass;
-                selected_theme.builder.frosted_panel = self.frosted_glass;
-                selected_theme.builder.frosted_system_interface = self.frosted_glass;
-                selected_theme.builder.frosted_windows = self.frosted_glass;
+        selected_theme.builder.frosted_applets = self.frosted_glass;
+        selected_theme.builder.frosted_panel = self.frosted_glass;
+        selected_theme.builder.frosted_system_interface = self.frosted_glass;
+        selected_theme.builder.frosted_windows = self.frosted_glass;
 
-                let theme = selected_theme.builder.clone().build();
-                self.selected = index;
+        let theme = selected_theme.builder.clone().build();
+        self.selected = index;
 
-                let (builder_config, theme_config) = if selected_theme.is_dark {
-                    (
-                        self.dark_theme_builder_config.as_ref(),
-                        self.dark_theme_config.as_ref(),
-                    )
-                } else {
-                    (
-                        self.light_theme_builder_config.as_ref(),
-                        self.light_theme_config.as_ref(),
-                    )
-                };
+        let (builder_config, theme_config) = if selected_theme.is_dark {
+            (
+                self.dark_theme_builder_config.as_ref(),
+                self.dark_theme_config.as_ref(),
+            )
+        } else {
+            (
+                self.light_theme_builder_config.as_ref(),
+                self.light_theme_config.as_ref(),
+            )
+        };
 
-                if let Some(builder_config) = builder_config {
-                    _ = selected_theme.builder.write_entry(builder_config);
-                }
-
-                if let Some(theme_config) = theme_config {
-                    _ = theme.write_entry(theme_config);
-                }
-
-                selected_theme.theme = theme.clone();
-
-                if let Some(theme_mode_config) = &self.theme_mode_config
-                    && let Err(why) = theme_mode_config.set("is_dark", selected_theme.is_dark)
-                {
-                    tracing::warn!(why = why.to_string(), "failed to set theme mode");
-                }
-
-                if let Some(slug) = &selected_theme.slug
-                    && let Err(why) = bundle::apply_background(
-                        slug,
-                        bundle::Mode::from_is_dark(selected_theme.is_dark),
-                    )
-                {
-                    tracing::warn!(why = why.to_string(), "failed to apply bundle background");
-                }
-
-                cosmic::Task::done(page::Message::SetTheme(cosmic::Theme {
-                    theme_type: ThemeType::Custom(Arc::new(theme)),
-                    ..cosmic::Theme::default()
-                }))
-            }
-            Message::ToggleFrosted(enabled) => {
-                self.frosted_glass = enabled;
-                self.update(Message::Select(self.selected))
-            }
+        if let Some(builder_config) = builder_config {
+            _ = selected_theme.builder.write_entry(builder_config);
         }
+
+        if let Some(theme_config) = theme_config {
+            _ = theme.write_entry(theme_config);
+        }
+
+        selected_theme.theme = theme.clone();
+
+        if let Some(theme_mode_config) = &self.theme_mode_config
+            && let Err(why) = theme_mode_config.set("is_dark", selected_theme.is_dark)
+        {
+            tracing::warn!(why = why.to_string(), "failed to set theme mode");
+        }
+
+        if let Some(slug) = &selected_theme.slug
+            && let Err(why) =
+                bundle::apply_background(slug, bundle::Mode::from_is_dark(selected_theme.is_dark))
+        {
+            tracing::warn!(why = why.to_string(), "failed to apply bundle background");
+        }
+        cx.notify();
     }
 }
 
-impl page::Page for Page {
-    fn as_any(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-
+impl super::Page for Page {
     fn title(&self) -> String {
         fl!("appearance-page")
     }
@@ -215,93 +182,60 @@ impl page::Page for Page {
     fn skippable(&self) -> bool {
         true
     }
+}
 
-    fn view(&self) -> Element<'_, page::Message> {
-        let cosmic_theme::Spacing {
-            space_xxs,
-            space_s,
-            space_m,
-            space_xl,
-            ..
-        } = theme::spacing();
-
-        let mut grid = widget::grid().column_spacing(space_m).row_spacing(space_m);
-        for (i, theme) in self.themes.iter().enumerate() {
-            if i > 0 && i % 3 == 0 {
-                grid = grid.insert_row();
-            }
-
-            let thumbnail = preview::view(&theme.theme);
-
-            let button = widget::button::custom_image_button(thumbnail, None)
-                .class(theme::Button::Image)
-                .description(&theme.name)
-                .selected(i == self.selected)
-                .on_press(Message::Select(i).into());
-
-            let selection = widget::column::with_capacity(2)
-                .push(button)
-                .push(widget::text::body(&theme.name))
-                .spacing(space_s)
-                .align_x(Alignment::Center);
-
-            grid = grid.push(selection);
-        }
-
-        let mut content = widget::column::with_capacity(2)
-            .spacing(space_m)
-            .align_x(alignment::Horizontal::Center);
-        content = content.push(grid);
-        let mut effects_column = widget::column::with_capacity(2)
-            .spacing(space_xxs)
-            .align_x(alignment::Horizontal::Center);
-        effects_column = effects_column
-            .push(widget::text::heading(fl!("appearance-page", "effects")).width(Length::Fill))
-            .align_x(alignment::Horizontal::Center);
-        let mut effects = widget::row::with_capacity(2).spacing(space_xxs);
-        effects = effects.push(
-            ListColumn::new()
-                .list_item_padding([space_xxs + 1, space_m]) // attempts to match size of tip
-                .add(
-                    cosmic::widget::settings::item::builder(fl!(
-                        "appearance-page",
-                        "frosted-glass"
-                    ))
-                    .description(fl!("appearance-page", "frosted-description"))
-                    .toggler(self.frosted_glass, |v| {
-                        page::Message::Appearance(Message::ToggleFrosted(v))
-                    }),
-                ),
+impl Render for Page {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tiles: Vec<_> = self
+            .themes
+            .iter()
+            .enumerate()
+            .map(|(index, theme)| {
+                ui::tile(
+                    ("theme", index),
+                    preview::view(&theme.theme),
+                    theme.name.clone(),
+                    index == self.selected,
+                    cx,
+                )
+                .on_click(cx.listener(move |page, _, _, cx| page.select(index, cx)))
+            })
+            .collect();
+        let frosted = switch("frosted", self.frosted_glass, cx)
+            .tab_index(0)
+            .on_click(cx.listener(|page, _, _, cx| {
+                page.frosted_glass = !page.frosted_glass;
+                page.select(page.selected, cx);
+                cx.notify();
+            }));
+        let effects = ui::section(cx).child(ui::setting(
+            fl!("appearance-page", "frosted-glass"),
+            Some(fl!("appearance-page", "frosted-description").into()),
+            frosted,
+        ));
+        let accent = rgba(Look::get(cx).accent_text_color());
+        // One run of text, so that a long translation wraps as a sentence.
+        let label = fl!("appearance-page", "tip");
+        let highlight = HighlightStyle {
+            color: Some(accent.into()),
+            ..Default::default()
+        };
+        let tip = div().w_full().flex_none().text_center().child(
+            StyledText::new(format!("{label} {}", fl!("appearance-page", "effects-tip")))
+                .with_highlights([(0..label.len(), highlight)]),
         );
-        let t = theme::active();
-        effects = effects.push(
-            ListColumn::new().add(
-                rich_text![
-                    span(fl!("appearance-page", "tip"))
-                        .color(t.cosmic().accent_text_color())
-                        .size(14)
-                        .line_height(LineHeight::Absolute(20.0.into()))
-                        .font(cosmic::font::default()),
-                    span(" ")
-                        .size(14)
-                        .line_height(LineHeight::Absolute(20.0.into()))
-                        .font(cosmic::font::default()),
-                    span(fl!("appearance-page", "effects-tip"))
-                        .size(14)
-                        .line_height(LineHeight::Absolute(20.0.into()))
-                        .font(cosmic::font::default())
-                ]
-                .on_link_click(never),
-            ),
-        );
-        effects_column = effects_column.push(effects);
-
-        content = content.push(effects_column);
-
-        widget::column::with_capacity(2)
-            .push(widget::scrollable(content))
-            .align_x(Alignment::Center)
-            .spacing(space_xl)
-            .into()
+        ui::scrolling("appearance")
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .flex_none()
+                    .justify_center()
+                    .gap(px(24.0))
+                    .children(tiles),
+            )
+            .child(cosmic_gpui::heading(fl!("appearance-page", "effects")).px(px(16.0)))
+            .child(effects)
+            .child(tip)
     }
 }

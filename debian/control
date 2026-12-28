@@ -21,8 +21,13 @@ Architecture: amd64 arm64
 Depends:
     cosmic-session,
     cosmic-settings,
+    libfontconfig1,
+    libvulkan1,
+    libwayland-client0,
     ${misc:Depends},
     ${shlibs:Depends}
+Recommends:
+    mesa-vulkan-drivers
 Description: COSMIC Initial Setup
 
 Package: cosmic-initial-setup-casper

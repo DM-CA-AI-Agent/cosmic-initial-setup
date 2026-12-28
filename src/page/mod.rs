@@ -1,22 +1,18 @@
-use cosmic::iced::Subscription;
-use cosmic::{Element, surface, widget};
-use indexmap::IndexMap;
-use std::any::{Any, TypeId};
+use gpui::{AnyElement, AnyView, App, AppContext as _, Context, Entity, Render, Task, Window};
+
+use crate::Setup;
 
 pub mod a11y;
 pub mod appearance;
 pub mod keyboard;
 pub mod language;
-pub mod launcher;
 pub mod layout;
 pub mod location;
-pub mod new_apps;
-pub mod new_shortcuts;
+pub mod picture;
 #[cfg(feature = "pop-os")]
 pub mod updates;
 pub mod user;
 pub mod wifi;
-pub mod workflow;
 
 pub enum AppMode {
     NewInstall {
@@ -26,123 +22,14 @@ pub enum AppMode {
     GnomeTransition,
 }
 
-#[inline]
-pub fn pages(mode: AppMode) -> IndexMap<TypeId, Box<dyn Page>> {
-    let mut pages: IndexMap<TypeId, Box<dyn Page>> = IndexMap::new();
-    pages.insert(TypeId::of::<a11y::Page>(), Box::new(a11y::Page::new()));
-
-    if let AppMode::NewInstall { create_user } = mode {
-        if wifi::device_exists() {
-            pages.insert(TypeId::of::<wifi::Page>(), Box::new(wifi::Page::default()));
-        }
-
-        #[cfg(not(feature = "nixos"))]
-        pages.insert(
-            TypeId::of::<language::Page>(),
-            Box::new(language::Page::new()),
-        );
-
-        pages.insert(
-            TypeId::of::<keyboard::Page>(),
-            Box::new(keyboard::Page::new()),
-        );
-
-        if create_user {
-            pages.insert(TypeId::of::<user::Page>(), Box::new(user::Page::default()));
-        }
-
-        #[cfg(not(feature = "nixos"))]
-        pages.insert(
-            TypeId::of::<location::Page>(),
-            Box::new(location::Page::new()),
-        );
-
-        #[cfg(feature = "pop-os")]
-        pages.insert(
-            TypeId::of::<updates::Page>(),
-            Box::new(updates::Page::new()),
-        );
-    }
-
-    pages.insert(
-        TypeId::of::<appearance::Page>(),
-        Box::new(appearance::Page::new()),
-    );
-
-    pages.insert(
-        TypeId::of::<layout::Page>(),
-        Box::new(layout::Page::default()),
-    );
-
-    if matches!(mode, AppMode::GnomeTransition) {
-        pages.insert(
-            TypeId::of::<new_apps::Page>(),
-            Box::new(new_apps::Page::default()),
-        );
-    }
-
-    pages.insert(
-        TypeId::of::<workflow::Page>(),
-        Box::new(workflow::Page::default()),
-    );
-
-    pages.insert(
-        TypeId::of::<new_shortcuts::Page>(),
-        Box::new(new_shortcuts::Page::default()),
-    );
-
-    pages.insert(
-        TypeId::of::<launcher::Page>(),
-        Box::new(launcher::Page::new()),
-    );
-
-    pages
-}
-
-#[derive(Clone, Debug)]
-pub enum Message {
-    A11y(a11y::Message),
-    Appearance(appearance::Message),
-    Keyboard(keyboard::Message),
-    Language(language::Message),
-    Layout(layout::Message),
-    Location(location::Message),
-    SetTheme(cosmic::Theme),
-    #[cfg(feature = "pop-os")]
-    Updates(updates::Message),
-    User(user::Message),
-    WiFi(wifi::Message),
-    /// Handling of internal messages
-    Surface(surface::Action<crate::Message>),
-}
-
-impl From<Message> for super::Message {
-    fn from(message: Message) -> Self {
-        super::Message::PageMessage(message)
-    }
-}
-
-pub trait Page {
-    fn as_any(&mut self) -> &mut dyn Any;
-
+pub trait Page: Render + Sized {
     fn title(&self) -> String;
-
-    fn init(&mut self) -> cosmic::Task<Message> {
-        cosmic::Task::none()
-    }
-
-    fn apply_settings(&mut self) -> cosmic::Task<Message> {
-        cosmic::Task::none()
-    }
-
-    fn open(&mut self) -> cosmic::Task<Message> {
-        cosmic::Task::none()
-    }
 
     fn width(&self) -> f32 {
         640.0
     }
 
+    /// Whether what the page asks for has been given.
     fn completed(&self) -> bool {
         true
     }
@@ -155,15 +42,120 @@ pub trait Page {
         false
     }
 
-    fn dialog(&self) -> Option<Element<'_, Message>> {
+    /// The page has come into view.
+    fn open(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    /// What is left to do when setup finishes.
+    fn apply(&mut self, _cx: &mut Context<Self>) -> Option<Task<Result<(), String>>> {
         None
     }
 
-    fn view(&self) -> Element<'_, Message> {
-        widget::text::body("TODO").into()
+    /// Drawn over the whole window.
+    fn dialog(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
+}
+
+/// A [`Page`] of any kind.
+pub trait Handle {
+    fn title(&self, cx: &App) -> String;
+    fn width(&self, cx: &App) -> f32;
+    fn completed(&self, cx: &App) -> bool;
+    fn optional(&self, cx: &App) -> bool;
+    fn skippable(&self, cx: &App) -> bool;
+    fn view(&self) -> AnyView;
+    fn open(&self, window: &mut Window, cx: &mut App);
+    fn apply(&self, cx: &mut App) -> Option<Task<Result<(), String>>>;
+    fn dialog(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement>;
+}
+
+impl<T: Page> Handle for Entity<T> {
+    fn title(&self, cx: &App) -> String {
+        self.read(cx).title()
     }
 
-    fn subscription(&self) -> Subscription<Message> {
-        Subscription::none()
+    fn width(&self, cx: &App) -> f32 {
+        self.read(cx).width()
     }
+
+    fn completed(&self, cx: &App) -> bool {
+        self.read(cx).completed()
+    }
+
+    fn optional(&self, cx: &App) -> bool {
+        self.read(cx).optional()
+    }
+
+    fn skippable(&self, cx: &App) -> bool {
+        self.read(cx).skippable()
+    }
+
+    fn view(&self) -> AnyView {
+        self.clone().into()
+    }
+
+    fn open(&self, window: &mut Window, cx: &mut App) {
+        self.update(cx, |page, cx| page.open(window, cx));
+    }
+
+    fn apply(&self, cx: &mut App) -> Option<Task<Result<(), String>>> {
+        self.update(cx, |page, cx| page.apply(cx))
+    }
+
+    fn dialog(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        self.update(cx, |page, cx| page.dialog(window, cx))
+    }
+}
+
+/// Makes a page, and redraws the window around it whenever it changes.
+fn add<T: Page>(
+    pages: &mut Vec<Box<dyn Handle>>,
+    window: &mut Window,
+    cx: &mut Context<Setup>,
+    new: impl FnOnce(&mut Window, &mut Context<T>) -> T,
+) {
+    let page = cx.new(|cx| new(window, cx));
+    cx.observe(&page, |_, _, cx| cx.notify()).detach();
+    pages.push(Box::new(page));
+}
+
+pub fn pages(mode: AppMode, window: &mut Window, cx: &mut Context<Setup>) -> Vec<Box<dyn Handle>> {
+    let mut pages = Vec::new();
+    add(&mut pages, window, cx, |_, cx| a11y::Page::new(cx));
+
+    if let AppMode::NewInstall { create_user } = mode {
+        if wifi::device_exists() {
+            add(&mut pages, window, cx, |_, cx| wifi::Page::new(cx));
+        }
+
+        #[cfg(not(feature = "nixos"))]
+        add(&mut pages, window, cx, |_, cx| language::Page::new(cx));
+
+        add(&mut pages, window, cx, |_, cx| keyboard::Page::new(cx));
+
+        if create_user {
+            add(&mut pages, window, cx, |_, cx| user::Page::new(cx));
+        }
+
+        #[cfg(not(feature = "nixos"))]
+        add(&mut pages, window, cx, |_, cx| location::Page::new(cx));
+
+        #[cfg(feature = "pop-os")]
+        add(&mut pages, window, cx, |_, cx| updates::Page::new(cx));
+    }
+
+    add(&mut pages, window, cx, |_, _| appearance::Page::new());
+    add(&mut pages, window, cx, |_, _| layout::Page::new());
+
+    if matches!(mode, AppMode::GnomeTransition) {
+        add(&mut pages, window, cx, |_, _| picture::Page::new_apps());
+    }
+
+    add(&mut pages, window, cx, |_, _| picture::Page::workflow());
+    add(&mut pages, window, cx, |_, _| {
+        picture::Page::new_shortcuts()
+    });
+    add(&mut pages, window, cx, |_, _| picture::Page::launcher());
+
+    pages
 }
