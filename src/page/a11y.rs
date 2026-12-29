@@ -1,433 +1,329 @@
-use crate::{fl, page};
-use cosmic::iced::core::text::Wrapping;
-use cosmic::iced::{Alignment, Length, alignment};
-use cosmic::widget::{segmented_button, text};
-use cosmic::{Element, Task, surface, widget};
+use cosmic_gpui::{Button, switch, symbol};
 use cosmic_randr_shell::OutputKey;
-use cosmic_settings_a11y_manager_subscription::{
-    self as cosmic_a11y_manager, AccessibilityEvent, AccessibilityRequest,
-};
-use cosmic_settings_accessibility_subscription as a11y_bus;
-use futures::channel::mpsc::Sender;
-use futures::{FutureExt, SinkExt};
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use tokio::sync::mpsc::UnboundedSender;
+use cosmic_services::accessibility::{self, AccessibilityEvent, AccessibilityRequest};
+use futures::StreamExt;
+use futures::channel::mpsc;
+use gpui::prelude::*;
+use gpui::{Context, IntoElement, Window, div, px};
 
-/// Create static DPI_SCALE variables.
-#[crabtime::function]
-fn gen_dpi_scale_variables(components: Vec<String>) {
-    let values = components.join(", ");
+use crate::{fl, rt, ui};
 
-    let scales = components
-        .iter()
-        .map(|scale| format!("\"{scale}%\""))
-        .collect::<Vec<String>>()
-        .join(", ");
-
-    crabtime::output! {
-        static DPI_SCALES: &[u32] = &[ {{values}} ];
-        static DPI_SCALE_LABELS: &[&str] = &[ {{scales}} ];
-    }
-}
-
-gen_dpi_scale_variables!([50, 75, 100, 125, 150, 175, 200, 225, 250, 275, 300]);
+/// Scales go from 50% to 300% in steps of 25%.
+const SCALE_STEPS: usize = 11;
 
 pub struct Page {
     list: cosmic_randr_shell::List,
-    displays: segmented_button::SingleSelectModel,
+    /// The displays, by name.
+    displays: Vec<OutputKey>,
+    display: usize,
     magnifier_enabled: bool,
     reader_enabled: bool,
     scale: usize,
     interface_adjusted_scale: u32,
-    a11y_wayland_thread: Option<cosmic_a11y_manager::Sender>,
-    screen_reader_dbus_sender: Option<UnboundedSender<a11y_bus::Request>>,
-}
-
-impl page::Page for Page {
-    fn title(&self) -> String {
-        fl!("accessibility-page")
-    }
-
-    fn as_any(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-
-    fn init(&mut self) -> cosmic::Task<page::Message> {
-        let mut tasks = Vec::new();
-
-        // Intialize the a11y wayland thread.
-        if self.a11y_wayland_thread.is_none() {
-            match cosmic_a11y_manager::spawn_wayland_connection(1) {
-                Ok((tx, mut rx)) => {
-                    self.a11y_wayland_thread = Some(tx);
-
-                    let task = cosmic::Task::stream(cosmic::iced::stream::channel(
-                        1,
-                        |mut sender: Sender<page::Message>| async move {
-                            while let Some(event) = rx.recv().await {
-                                let _ = sender
-                                    .send(page::Message::A11y(Message::A11yEvent(event)))
-                                    .await;
-                            }
-                        },
-                    ));
-
-                    tasks.push(task);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        ?err,
-                        "Failed to spawn wayland connection for accessibility page"
-                    );
-                    self.a11y_wayland_thread = None;
-                }
-            }
-        }
-
-        tasks.push(cosmic::task::future(async {
-            let list = cosmic_randr_shell::list().await;
-            page::Message::from(Message::UpdateDisplayList(Arc::new(list)))
-        }));
-
-        cosmic::task::batch(tasks)
-    }
-
-    fn view(&self) -> Element<'_, page::Message> {
-        let spacing = cosmic::theme::spacing();
-
-        let screen_reader = {
-            let text = widget::column::with_capacity(2)
-                .spacing(2)
-                .push(
-                    text::body(fl!("accessibility-page", "screen-reader")).wrapping(Wrapping::Word),
-                )
-                .push(text::caption("Super + Alt + S").wrapping(Wrapping::Word))
-                .width(Length::Shrink);
-
-            let icon = self.reader_enabled.then(|| {
-                widget::icon::from_name("audio-speakers-symbolic")
-                    .icon()
-                    .size(24)
-                    .class(cosmic::style::Svg::custom(|theme| {
-                        cosmic::iced::widget::svg::Style {
-                            color: Some(theme.cosmic().success_text_color().into()),
-                        }
-                    }))
-            });
-
-            widget::settings::item_row(vec![
-                widget::row::with_capacity(2)
-                    .spacing(spacing.space_xs)
-                    .push(text)
-                    .push_maybe(icon)
-                    .align_y(alignment::Vertical::Center)
-                    .width(Length::Fill)
-                    .into(),
-                widget::toggler(self.reader_enabled)
-                    .on_toggle(|enable| Message::ScreenReaderEnabled(enable).into())
-                    .into(),
-            ])
-        };
-
-        let display_switcher = (self.displays.len() > 1).then(|| {
-            widget::tab_bar::horizontal(&self.displays)
-                .button_alignment(Alignment::Center)
-                .on_activate(|e| Message::Display(e).into())
-        });
-
-        let scale = widget::settings::item::builder(fl!("accessibility-page", "scale")).control(
-            widget::dropdown::popup_dropdown(
-                DPI_SCALE_LABELS,
-                Some(self.scale),
-                |option| Message::Scale(option).into(),
-                cosmic::iced::window::Id::RESERVED,
-                |e| page::Message::A11y(Message::Surface(e)),
-                |a| a.into(),
-            ),
-        );
-
-        let scale_options =
-            widget::settings::item::builder(fl!("accessibility-page", "scale-options")).control(
-                widget::spin_button(
-                    format!("{}%", self.interface_adjusted_scale),
-                    fl!("accessibility-page", "scale-options"),
-                    self.interface_adjusted_scale,
-                    5,
-                    0,
-                    20,
-                    |value| Message::ScaleAdjust(value).into(),
-                ),
-            );
-
-        let magnifier = widget::settings::item::builder(fl!("accessibility-page", "magnifier"))
-            .description(fl!("accessibility-page", "magnifier-description"))
-            .toggler(self.magnifier_enabled, |enable| {
-                Message::MagnifierEnabled(enable).into()
-            });
-
-        let a11y_section = widget::settings::section()
-            .add(screen_reader)
-            .add(magnifier);
-
-        let display_settings = widget::settings::section().add(scale).add(scale_options);
-
-        if let Some(switcher) = display_switcher {
-            widget::column::with_capacity(5)
-                .push(a11y_section)
-                .push(widget::space::vertical().height(spacing.space_xl))
-                .push(switcher)
-                .push(widget::space::vertical().height(spacing.space_xxs))
-                .push(display_settings)
-                .into()
-        } else {
-            widget::column::with_capacity(3)
-                .push(a11y_section)
-                .push(widget::space::vertical().height(spacing.space_xl))
-                .push(display_settings.title(fl!("accessibility-page", "display-scaling")))
-                .into()
-        }
-    }
+    magnifier: Option<accessibility::Sender>,
+    screen_reader: Option<mpsc::UnboundedSender<bool>>,
 }
 
 impl Page {
-    pub fn new() -> Self {
-        Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let mut page = Self {
             list: cosmic_randr_shell::List::default(),
-            displays: segmented_button::SingleSelectModel::default(),
+            displays: Vec::new(),
+            display: 0,
             magnifier_enabled: false,
             reader_enabled: false,
             scale: 2,
             interface_adjusted_scale: 0,
-            a11y_wayland_thread: None,
-            screen_reader_dbus_sender: None,
-        }
-    }
-
-    pub fn update(&mut self, message: Message) -> cosmic::Task<page::Message> {
-        match message {
-            Message::A11yEvent(AccessibilityEvent::Bound(_version)) => {
-                // self.wayland_available = Some(version);
-            }
-
-            Message::A11yEvent(AccessibilityEvent::Magnifier(value)) => {
-                self.magnifier_enabled = value;
-            }
-
-            Message::A11yEvent(AccessibilityEvent::ScreenFilter {
-                inverted: _,
-                filter: _,
-            }) => {
-                //     self.screen_inverted = inverted;
-                //     self.screen_filter_active = filter.is_some();
-                //     if let Some(filter) = filter {
-                //         self.screen_filter_selection = filter;
-                //     }
-            }
-
-            Message::A11yEvent(AccessibilityEvent::Closed) => {
-                // self.wayland_available = None;
-                // self.screen_filter_active = false;
-            }
-
-            Message::MagnifierEnabled(enabled) => {
-                if let Some(sender) = self.a11y_wayland_thread.as_ref() {
-                    tracing::debug!("toggling magnifier to {enabled}");
-                    let _ = sender.send(AccessibilityRequest::Magnifier(enabled));
-                }
-            }
-
-            Message::Scale(option) => return self.set_scale(option, 0),
-
-            Message::ScaleAdjust(scale_adjust) => {
-                return self.set_scale(self.scale, scale_adjust);
-            }
-
-            Message::ScaleAdjustResult(ScaleAdjustResult::Success) => {}
-
-            Message::ScaleAdjustResult(ScaleAdjustResult::FailureCode(_code)) => {}
-
-            Message::ScaleAdjustResult(ScaleAdjustResult::SpawnFailure(_why)) => {}
-
-            Message::ScreenReaderEnabled(enabled) => {
-                if let Some(tx) = &self.screen_reader_dbus_sender {
-                    self.reader_enabled = enabled;
-                    let _ = tx.send(a11y_bus::Request::ScreenReader(enabled));
-                } else {
-                    self.reader_enabled = false;
-                }
-            }
-
-            Message::A11yBus(update) => match update {
-                a11y_bus::Response::Error(err) => {
-                    tracing::error!(?err, "screen reader dbus error");
-                    let _ = self.screen_reader_dbus_sender.take();
-                    self.reader_enabled = false;
-                }
-                a11y_bus::Response::ScreenReader(enabled) => {
-                    self.reader_enabled = enabled;
-                }
-                a11y_bus::Response::IsEnabled(_) => (),
-                a11y_bus::Response::Init(enabled, tx) => {
-                    self.reader_enabled = enabled;
-                    self.screen_reader_dbus_sender = Some(tx);
-                    return cosmic::Task::done(Message::ScreenReaderEnabled(true).into());
-                }
-            },
-            Message::Display(entity) => self.set_active_display(entity),
-
-            Message::UpdateDisplayList(result) => match Arc::into_inner(result) {
-                Some(Ok(outputs)) => {
-                    self.list = outputs;
-                    self.displays.clear();
-
-                    let sorted_outputs = self
-                        .list
-                        .outputs
-                        .iter()
-                        .map(|(key, output)| (&*output.name, key))
-                        .collect::<BTreeMap<_, _>>();
-
-                    let active_display_name = self
-                        .displays
-                        .text_remove(self.displays.active())
-                        .unwrap_or_default();
-
-                    let mut active_tab_pos: u16 = 0;
-
-                    for (pos, (_name, id)) in sorted_outputs.into_iter().enumerate() {
-                        let Some(output) = self.list.outputs.get(id) else {
-                            continue;
-                        };
-
-                        if output.name == active_display_name {
-                            active_tab_pos = pos as u16;
-                        }
-
-                        self.displays
-                            .insert()
-                            .text(output.name.clone())
-                            .data::<OutputKey>(id);
-                    }
-
-                    self.displays.activate_position(active_tab_pos);
-                    self.set_active_display(self.displays.active());
-                }
-
-                Some(Err(why)) => {
-                    tracing::debug!("error fetching displays: {}", why);
-                }
-
-                None => (),
-            },
-            Message::Surface(a) => {
-                return cosmic::task::message(page::Message::Surface(a));
-            }
-        }
-
-        Task::none()
-    }
-
-    fn set_active_display(&mut self, display: segmented_button::Entity) {
-        let Some(&output_id) = self.displays.data::<OutputKey>(display) else {
-            return;
+            magnifier: None,
+            screen_reader: None,
         };
+        page.follow_magnifier(cx);
+        page.follow_screen_reader(cx);
+        page.read_displays(cx);
+        page
+    }
 
-        let Some(output) = self.list.outputs.get(output_id) else {
+    fn follow_magnifier(&mut self, cx: &mut Context<Self>) {
+        let mut events = match accessibility::compositor(1) {
+            Ok((sender, events)) => {
+                self.magnifier = Some(sender);
+                events
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    "Failed to spawn wayland connection for accessibility page"
+                );
+                return;
+            }
+        };
+        cx.spawn(async move |page, cx| {
+            while let Some(event) = events.next().await {
+                if let AccessibilityEvent::Magnifier(value) = event {
+                    let done = page.update(cx, |page, cx| {
+                        page.magnifier_enabled = value;
+                        cx.notify();
+                    });
+                    if done.is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn follow_screen_reader(&mut self, cx: &mut Context<Self>) {
+        let (states, mut changes) = mpsc::unbounded();
+        let (sender, requests) = mpsc::unbounded();
+        // Setup begins with the screen reader on, so that it can be heard by
+        // those who can't see the switch.
+        let _ = sender.unbounded_send(true);
+        self.screen_reader = Some(sender);
+        rt::spawn(async move {
+            if let Err(err) = accessibility::screen_reader(states, requests).await {
+                tracing::error!(?err, "screen reader dbus error");
+            }
+        });
+        cx.spawn(async move |page, cx| {
+            while let Some(enabled) = changes.next().await {
+                let done = page.update(cx, |page, cx| {
+                    page.reader_enabled = enabled;
+                    cx.notify();
+                });
+                if done.is_err() {
+                    return;
+                }
+            }
+            // The screen reader can't be reached.
+            let _ = page.update(cx, |page, cx| {
+                page.screen_reader = None;
+                page.reader_enabled = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn read_displays(&mut self, cx: &mut Context<Self>) {
+        let list = rt::spawn(cosmic_randr_shell::list());
+        cx.spawn(async move |page, cx| {
+            let list = match list.await {
+                Ok(Ok(list)) => list,
+                Ok(Err(why)) => {
+                    tracing::debug!("error fetching displays: {}", why);
+                    return;
+                }
+                Err(why) => {
+                    tracing::debug!("error fetching displays: {}", why);
+                    return;
+                }
+            };
+            let _ = page.update(cx, |page, cx| {
+                let mut displays: Vec<_> = list.outputs.iter().map(|(key, _)| key).collect();
+                displays.sort_by(|a, b| list.outputs[*a].name.cmp(&list.outputs[*b].name));
+                page.list = list;
+                page.displays = displays;
+                page.set_active_display(0);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_active_display(&mut self, display: usize) {
+        let Some(output) = self
+            .displays
+            .get(display)
+            .and_then(|key| self.list.outputs.get(*key))
+        else {
             return;
         };
 
         let scale_u32 = ((output.scale * 100.0) as u32).min(300);
         self.scale = (scale_u32 / 25).checked_sub(2).unwrap_or(2) as usize;
         self.interface_adjusted_scale = ((scale_u32 % 25).min(20) as f32 / 5.0).round() as u32 * 5;
-        self.displays.activate(display);
+        self.display = display;
     }
 
-    /// Set the scale of each display.
-    fn set_scale(&mut self, option: usize, scale_adjust: u32) -> Task<page::Message> {
+    /// Set the scale of the chosen display.
+    fn set_scale(&mut self, option: usize, scale_adjust: u32) {
         tracing::debug!("setting scale {option} with {scale_adjust}");
-        let Some(&output_id) = self.displays.active_data::<OutputKey>() else {
-            return Task::none();
+        let Some(&output_id) = self.displays.get(self.display) else {
+            return;
         };
         self.scale = option;
         self.interface_adjusted_scale = scale_adjust;
 
-        self.list
-            .outputs
-            .get_mut(output_id)
-            .and_then(|output| {
-                let current = &self.list.modes[output.current?];
-                let scale = (option * 25 + 50) as u32 + self.interface_adjusted_scale.min(20);
-                output.scale = scale as f64 / 100.0;
+        let Some(output) = self.list.outputs.get_mut(output_id) else {
+            return;
+        };
+        let Some(current) = output.current else {
+            return;
+        };
+        let current = &self.list.modes[current];
+        let scale = (option * 25 + 50) as u32 + self.interface_adjusted_scale.min(20);
+        output.scale = f64::from(scale) / 100.0;
 
-                let mut command = tokio::process::Command::new("cosmic-randr");
+        let mut command = tokio::process::Command::new("cosmic-randr");
+        command
+            .arg("mode")
+            .arg("--scale")
+            .arg(format!("{}.{:02}", scale / 100, scale % 100))
+            .arg("--refresh")
+            .arg(format!(
+                "{}.{:03}",
+                current.refresh_rate / 1000,
+                current.refresh_rate % 1000
+            ))
+            .arg(output.name.as_str())
+            .arg(current.size.0.to_string())
+            .arg(current.size.1.to_string());
 
-                command
-                    .arg("mode")
-                    .arg("--scale")
-                    .arg(format!("{}.{:02}", scale / 100, scale % 100))
-                    .arg("--refresh")
-                    .arg(format!(
-                        "{}.{:03}",
-                        current.refresh_rate / 1000,
-                        current.refresh_rate % 1000
-                    ))
-                    .arg(output.name.as_str())
-                    .arg(itoa::Buffer::new().format(current.size.0))
-                    .arg(itoa::Buffer::new().format(current.size.1));
+        rt::spawn(async move {
+            tracing::debug!("running command: {command:?}");
+            match command.status().await {
+                Ok(status) if status.success() => {}
+                Ok(status) => tracing::warn!("cosmic-randr failed: {status}"),
+                Err(why) => tracing::warn!("failed to run cosmic-randr: {why}"),
+            }
+        });
+    }
 
-                tracing::debug!("running command: {command:?}");
-
-                let command_fut = command
-                    .status()
-                    .map(|result| {
-                        Message::ScaleAdjustResult(match result {
-                            Ok(status) if status.success() => ScaleAdjustResult::Success,
-                            Ok(status) => ScaleAdjustResult::FailureCode(status.code()),
-                            Err(why) => ScaleAdjustResult::SpawnFailure(Arc::new(why)),
-                        })
-                    })
-                    .map_into::<page::Message>();
-
-                Some(cosmic::task::future(command_fut))
-            })
-            .unwrap_or_else(Task::none)
+    /// A value with buttons to lower and raise it.
+    fn stepper(
+        &self,
+        id: &'static str,
+        value: String,
+        lower: Option<(usize, u32)>,
+        raise: Option<(usize, u32)>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let button = |name: &'static str, label: &'static str, to: Option<(usize, u32)>| {
+            Button::new((name, usize::from(label == "+")), label)
+                .disabled(to.is_none())
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    if let Some((scale, adjust)) = to {
+                        page.set_scale(scale, adjust);
+                        cx.notify();
+                    }
+                }))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(button(id, "−", lower))
+            .child(div().w(px(56.0)).text_center().child(value))
+            .child(button(id, "+", raise))
     }
 }
 
-#[derive(Clone, Debug)]
-pub enum ScaleAdjustResult {
-    Success,
-    FailureCode(Option<i32>),
-    SpawnFailure(Arc<std::io::Error>),
+impl super::Page for Page {
+    fn title(&self) -> String {
+        fl!("accessibility-page")
+    }
 }
 
-#[derive(Clone, Debug)]
-pub enum Message {
-    /// Handle an a11y event.
-    A11yEvent(AccessibilityEvent),
-    /// Change the active display tab
-    Display(segmented_button::Entity),
-    /// Toggle the screen magnifier.
-    MagnifierEnabled(bool),
-    /// Set the preferred scale for a display.
-    Scale(usize),
-    /// Adjust the display scale.
-    ScaleAdjust(u32),
-    /// Status of scale adjust command.
-    ScaleAdjustResult(ScaleAdjustResult),
-    /// Handling of internal messages
-    Surface(surface::Action<crate::Message>),
-    /// Screen reader DBus events.
-    A11yBus(a11y_bus::Response),
-    /// Enable the screen reader.
-    ScreenReaderEnabled(bool),
-    /// Update the display list
-    UpdateDisplayList(Arc<Result<cosmic_randr_shell::List, cosmic_randr_shell::Error>>),
-}
+impl Render for Page {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let success = cosmic_gpui::rgba(cosmic_gpui::CosmicTheme::get(cx).success_text_color());
+        let reader = switch("screen-reader", self.reader_enabled, cx)
+            .tab_index(0)
+            .on_click(cx.listener(|page, _, _, cx| {
+                let enabled = !page.reader_enabled;
+                if let Some(sender) = &page.screen_reader
+                    && sender.unbounded_send(enabled).is_ok()
+                {
+                    page.reader_enabled = enabled;
+                }
+                cx.notify();
+            }));
+        let magnifier = switch("magnifier", self.magnifier_enabled, cx)
+            .tab_index(0)
+            .on_click(cx.listener(|page, _, _, _| {
+                if let Some(sender) = &page.magnifier {
+                    let enabled = !page.magnifier_enabled;
+                    tracing::debug!("toggling magnifier to {enabled}");
+                    let _ = sender.send(AccessibilityRequest::Magnifier(enabled));
+                }
+            }));
+        let reader = ui::setting(
+            fl!("accessibility-page", "screen-reader"),
+            Some("Super + Alt + S".into()),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .when(self.reader_enabled, |row| {
+                    row.child(symbol("audio-speakers-symbolic", "🔊", success))
+                })
+                .child(reader),
+        );
+        let switches = ui::section(cx).child(reader).child(ui::setting(
+            fl!("accessibility-page", "magnifier"),
+            Some(fl!("accessibility-page", "magnifier-description").into()),
+            magnifier,
+        ));
 
-impl From<Message> for page::Message {
-    fn from(message: Message) -> Self {
-        page::Message::A11y(message)
+        let (scale, adjust) = (self.scale, self.interface_adjusted_scale);
+        let percent = scale * 25 + 50;
+        let display = ui::section(cx)
+            .child(ui::setting(
+                fl!("accessibility-page", "scale"),
+                None,
+                self.stepper(
+                    "scale",
+                    format!("{percent}%"),
+                    scale.checked_sub(1).map(|scale| (scale, 0)),
+                    (scale + 1 < SCALE_STEPS).then_some((scale + 1, 0)),
+                    cx,
+                ),
+            ))
+            .child(ui::setting(
+                fl!("accessibility-page", "scale-options"),
+                None,
+                self.stepper(
+                    "scale-options",
+                    format!("{adjust}%"),
+                    adjust.checked_sub(5).map(|adjust| (scale, adjust)),
+                    (adjust < 20).then_some((scale, adjust + 5)),
+                    cx,
+                ),
+            ));
+
+        let tabs = (self.displays.len() > 1).then(|| {
+            div().flex().justify_center().gap(px(8.0)).children(
+                self.displays.iter().enumerate().map(|(index, key)| {
+                    let name = self
+                        .list
+                        .outputs
+                        .get(*key)
+                        .map_or_else(String::new, |output| output.name.clone());
+                    Button::new(("display", index), name)
+                        .selected(index == self.display)
+                        .on_click(cx.listener(move |page, _, _, cx| {
+                            page.set_active_display(index);
+                            cx.notify();
+                        }))
+                }),
+            )
+        });
+
+        let heading = tabs.is_none().then(|| {
+            cosmic_gpui::heading(fl!("accessibility-page", "display-scaling")).px(px(16.0))
+        });
+        ui::scrolling("accessibility")
+            .child(switches)
+            .children(tabs)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap(px(8.0))
+                    .children(heading)
+                    .child(display),
+            )
     }
 }

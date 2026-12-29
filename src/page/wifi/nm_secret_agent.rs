@@ -53,19 +53,15 @@ pub enum Request {
     },
 }
 
-pub fn secret_agent_stream(
-    identifier: impl AsRef<str>,
+/// Answers NetworkManager's requests for passwords until `rx` closes.
+pub async fn run(
+    identifier: &str,
     rx: tokio::sync::mpsc::Receiver<Request>,
-) -> impl futures::Stream<Item = Event> {
-    let identifier = identifier.as_ref().to_string();
-    cosmic::iced::stream::channel(
-        4,
-        move |mut msg_tx: futures::channel::mpsc::Sender<Event>| async move {
-            if let Err(error) = secret_agent_stream_impl(&identifier, msg_tx.clone(), rx).await {
-                _ = msg_tx.send(Event::Failed(error)).await;
-            }
-        },
-    )
+    mut msg_tx: futures::channel::mpsc::Sender<Event>,
+) {
+    if let Err(error) = secret_agent_stream_impl(identifier, msg_tx.clone(), rx).await {
+        _ = msg_tx.send(Event::Failed(error)).await;
+    }
 }
 
 async fn secret_agent_stream_impl(

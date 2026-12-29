@@ -1,158 +1,103 @@
-use cosmic::Element;
-use cosmic::cosmic_theme::Theme as CosmicTheme;
-use cosmic::iced::core::{Background, Border, Length};
-use cosmic::iced::{Alignment, Color};
-use cosmic::widget;
-use cosmic::widget::container::Style;
-use cosmic::widget::space::vertical;
+//! A small drawing of the desktop in a theme's colours.
 
-use crate::page;
+use cosmic_gpui::rgba;
+use cosmic_theme::Theme as CosmicTheme;
+use gpui::prelude::*;
+use gpui::{Div, Rgba, div, px};
 
 #[derive(Clone, Copy)]
 struct Colors {
-    base: Color,
-    divider: Color,
-    primary_container: Color,
-    primary_widget: Color,
-    secondary_widget: Color,
-    on: Color,
-    accent: Color,
+    base: Rgba,
+    divider: Rgba,
+    primary_container: Rgba,
+    primary_widget: Rgba,
+    secondary_widget: Rgba,
+    on: Rgba,
+    accent: Rgba,
 }
 
 impl Colors {
     fn new(theme: &CosmicTheme) -> Self {
         Self {
-            base: opaque(theme.bg_color().into()),
-            divider: opaque(theme.bg_divider().into()),
-            primary_container: opaque(theme.primary_container_color().into()),
-            primary_widget: opaque(theme.primary_component_color().into()),
-            secondary_widget: opaque(theme.secondary_component_color().into()),
-            on: opaque(theme.on_bg_color().into()),
-            accent: opaque(theme.accent_color().into()),
+            base: opaque(rgba(theme.bg_color())),
+            divider: opaque(rgba(theme.bg_divider())),
+            primary_container: opaque(rgba(theme.primary_container_color())),
+            primary_widget: opaque(rgba(theme.primary_component_color())),
+            secondary_widget: opaque(rgba(theme.secondary_component_color())),
+            on: opaque(rgba(theme.on_bg_color())),
+            accent: opaque(rgba(theme.accent_color())),
         }
     }
 }
 
-fn opaque(color: Color) -> Color {
-    Color { a: 1.0, ..color }
+fn opaque(color: Rgba) -> Rgba {
+    Rgba { a: 1.0, ..color }
 }
 
-fn styled(
-    color: Color,
-    radius: f32,
-    border_width: f32,
-    border_color: Color,
-) -> cosmic::theme::Container<'static> {
-    cosmic::theme::Container::custom(move |_| Style {
-        background: Some(Background::Color(color)),
-        border: Border {
-            radius: radius.into(),
-            width: border_width,
-            color: border_color,
-        },
-        snap: true,
-        ..Default::default()
-    })
+fn block(color: Rgba, radius: f32) -> Div {
+    div().flex_none().bg(color).rounded(px(radius))
 }
 
-fn fill(color: Color, radius: f32) -> cosmic::theme::Container<'static> {
-    styled(color, radius, 0., Color::TRANSPARENT)
+fn card_row(color: Rgba) -> Div {
+    div()
+        .flex()
+        .gap(px(4.0))
+        .children((0..3).map(|_| block(color, 2.0).flex_1().h(px(16.0))))
 }
 
-fn block(
-    color: Color,
-    radius: f32,
-    width: Length,
-    height: Length,
-) -> Element<'static, page::Message> {
-    widget::container(widget::Space::new().width(width).height(height))
-        .width(width)
-        .height(height)
-        .class(fill(color, radius))
-        .into()
-}
-
-fn card_row(color: Color) -> Element<'static, page::Message> {
-    let mut row = widget::row::with_capacity(3).spacing(4.0);
-    for _ in 0..3 {
-        row = row.push(block(color, 2.0, Length::Fill, Length::Fixed(16.0)));
-    }
-    row.into()
-}
-
-fn dot(color: Color) -> Element<'static, page::Message> {
-    block(color, 2.5, Length::Fixed(5.0), Length::Fixed(5.0))
-}
-
-pub fn view(theme: &CosmicTheme) -> Element<'static, page::Message> {
+pub fn view(theme: &CosmicTheme) -> Div {
     let colors = Colors::new(theme);
+    let marked = |index| if index == 1 { colors.accent } else { colors.on };
 
-    let mut menu = widget::column::with_capacity(5).spacing(4.0);
-    for index in 0..5 {
-        let color = if index == 1 { colors.accent } else { colors.on };
+    let sidebar = block(colors.secondary_widget, 2.0)
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .w(px(26.0))
+        .h_full()
+        .px(px(3.0))
+        .py(px(3.0))
+        .children((0..5).map(|index| block(marked(index), 1.25).w(px(20.0)).h(px(2.5))));
+    let main = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .gap(px(4.0))
+        .px(px(4.0))
+        .py(px(3.0))
+        .child(card_row(colors.primary_widget))
+        .child(card_row(colors.primary_widget));
+    let content = block(colors.divider, 0.0)
+        .w_full()
+        .h(px(64.0))
+        .p(px(2.0))
+        .child(
+            block(colors.primary_container, 4.0)
+                .flex()
+                .gap(px(2.0))
+                .size_full()
+                .p(px(2.0))
+                .child(sidebar)
+                .child(main),
+        );
+    let dots = div()
+        .flex()
+        .justify_center()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(6.0))
+        .children((0..4).map(|index| block(marked(index), 2.5).size(px(5.0))));
 
-        menu = menu.push(block(color, 1.25, Length::Fixed(20.0), Length::Fixed(2.5)));
-    }
-
-    let sidebar = widget::container(menu)
-        .width(Length::Fixed(26.0))
-        .height(Length::Fill)
-        .padding([3u16, 2u16])
-        .class(fill(colors.secondary_widget, 2.0));
-
-    let main = widget::container(
-        widget::column::with_capacity(2)
-            .push(card_row(colors.primary_widget))
-            .push(card_row(colors.primary_widget))
-            .spacing(4.0),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .padding([3u16, 4u16]);
-
-    let content = widget::container(
-        widget::row::with_capacity(2)
-            .push(sidebar)
-            .push(main)
-            .spacing(2.0),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .padding(2)
-    .class(fill(colors.primary_container, 4.0));
-
-    let content = widget::container(content)
-        .width(Length::Fill)
-        .height(Length::Fixed(64.0))
-        .padding(2)
-        .class(fill(colors.divider, 0.));
-
-    let mut dots = widget::row::with_capacity(4)
-        .spacing(5.0)
-        .align_y(Alignment::Center);
-    for index in 0..4 {
-        let color = if index == 1 { colors.accent } else { colors.on };
-
-        dots = dots.push(dot(color));
-    }
-
-    let dots = widget::container(dots)
-        .width(Length::Fill)
-        .height(Length::Fixed(6.0))
-        .center_x(Length::Fill)
-        .center_y(Length::Fill);
-
-    widget::container(
-        widget::column::with_capacity(3)
-            .push(vertical().height(6.))
-            .push(content)
-            .push(dots)
-            .spacing(1.0)
-            .width(Length::Fill)
-            .align_x(Alignment::Center),
-    )
-    .width(Length::Fixed(144.0))
-    .height(Length::Fixed(81.0))
-    .class(styled(colors.base, 6.0, 1., colors.divider))
-    .into()
+    block(colors.base, 6.0)
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .w(px(144.0))
+        .h(px(81.0))
+        .pt(px(6.0))
+        .border_1()
+        .border_color(colors.divider)
+        .overflow_hidden()
+        .child(content)
+        .child(dots)
 }
